@@ -16,31 +16,52 @@ else
     IFS=$',' read -r -a paths <<< "$2"
 fi
 
-if [ ! -z "$3" ]; then
-    export RAY_TOKEN=$3
-    access_token=$3
-fi
+# The access token comes from the environment, not from an argument (arguments show up in the
+# process list), and is not exported: only the ray commands that need it get it, see
+# run_ray_validate and ray_build_or_publish.
+access_token=${INPUT_ACCESS_TOKEN:-}
+unset INPUT_ACCESS_TOKEN
 
-if [ ! -z "$4" ]; then
-    extension_schema=$4
+if [ ! -z "$3" ]; then
+    extension_schema=$3
 else
     extension_schema="https://www.raycast.com/schemas/extension.json"
 fi
 
-if [ ! -z "$5" ]; then
+if [ ! -z "$4" ]; then
     SAVEIFS=$IFS
     IFS=$'\n'
-    allow_owners_only_for_extensions=($5)
+    allow_owners_only_for_extensions=($4)
     IFS=$SAVEIFS
 fi
 
-if [ ! -z "$6" ]; then
-    npmrc_path=$6
+if [ ! -z "$5" ]; then
+    npmrc_path=$5
 fi
 
-if [ ! -z "$7" ]; then
-    raycast_api_alpha_npm_token=$7
+if [ ! -z "$6" ]; then
+    raycast_api_alpha_npm_token=$6
 fi
+
+# Runs ray validate. It runs tools from the extension's own node_modules, so it gets the access
+# token only when it needs it: to look up the owner of an extension that is being published,
+# which fails without a token for a private organization.
+function run_ray_validate() {
+    if [ "$command" == "publish" ] && [ -n "$access_token" ] && [ -n "$(jq -r '.owner | values' package.json)" ]; then
+        RAY_TOKEN=$access_token $ray_validate
+    else
+        $ray_validate
+    fi
+}
+
+# Runs ray build or ray publish. Only publishing needs the access token.
+function ray_build_or_publish() {
+    if [ "$command" == "publish" ] && [ -n "$access_token" ]; then
+        RAY_TOKEN=$access_token $ray_build_publish
+    else
+        $ray_build_publish
+    fi
+}
 
 function ray_command_from_string() {
     case $1 in
@@ -137,15 +158,16 @@ for dir in "${paths[@]}" ; do
 
     # npm ci doesn't allow us to silence output properly
     # run it silently first and if it fails run it without silencing
+    # --ignore-scripts: install scripts of the extension and its dependencies must not run here
     set +e
-    npm ci --silent
+    npm ci --ignore-scripts --silent
     last_exit_code=${?}
     set -e
 
     if [ $last_exit_code -ne 0 ]; then
         echo "::error::Npm ci failed for $extension_folder"
         set +e
-        npm ci
+        npm ci --ignore-scripts
         set -e
         exit_code=1
         continue
@@ -158,12 +180,12 @@ for dir in "${paths[@]}" ; do
 
     ### Validate
     set +e
-    $ray_validate 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+    run_ray_validate 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
     last_exit_code=${?}
     set -e
     if [ $last_exit_code -eq 0 ]; then
         set +e
-        $ray_build_publish 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+        ray_build_or_publish 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
         last_exit_code=${?}
         set -e
     fi
