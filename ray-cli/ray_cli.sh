@@ -43,11 +43,20 @@ if [ ! -z "$6" ]; then
     raycast_api_alpha_npm_token=$6
 fi
 
+# Tells whether the Store returns an organization to a request without an access token.
+# Anything else (not found, a network error, an unexpected handle) counts as "no".
+function can_look_up_organization_without_token() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    curl --silent --fail --output /dev/null --max-time 10 "https://www.raycast.com/api/v1/organizations/$1"
+}
+
 # Runs ray validate. It runs tools from the extension's own node_modules, so it gets the access
 # token only when it needs it: to look up the owner of an extension that is being published,
-# which fails without a token for a private organization.
+# when the Store does not return that organization without a token (a private organization).
 function run_ray_validate() {
-    if [ "$command" == "publish" ] && [ -n "$access_token" ] && [ -n "$(jq -r '.owner | values' package.json)" ]; then
+    local owner
+    owner=$(jq -r '.owner | values' package.json)
+    if [ "$command" == "publish" ] && [ -n "$access_token" ] && [ -n "$owner" ] && ! can_look_up_organization_without_token "$owner"; then
         RAY_TOKEN=$access_token $ray_validate
     else
         $ray_validate
