@@ -17,7 +17,7 @@ else
 fi
 
 # The access token comes from the environment, not from an argument (arguments show up in the
-# process list), and is not exported: only the ray commands get it, see with_access_token.
+# process list), and is not exported: only ray publish gets it, see ray_build_or_publish.
 access_token=${INPUT_ACCESS_TOKEN:-}
 unset INPUT_ACCESS_TOKEN
 
@@ -42,12 +42,13 @@ if [ ! -z "$6" ]; then
     raycast_api_alpha_npm_token=$6
 fi
 
-# Runs a command with the access token in its environment.
-function with_access_token() {
-    if [ -n "$access_token" ]; then
-        RAY_TOKEN=$access_token "$@"
+# Runs ray build or ray publish. Only publishing needs the access token. Validation and builds
+# run tools from the extension's own node_modules, so they don't get it.
+function ray_build_or_publish() {
+    if [ "$command" == "publish" ] && [ -n "$access_token" ]; then
+        RAY_TOKEN=$access_token $ray_build_publish
     else
-        "$@"
+        $ray_build_publish
     fi
 }
 
@@ -168,12 +169,12 @@ for dir in "${paths[@]}" ; do
 
     ### Validate
     set +e
-    with_access_token $ray_validate 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+    $ray_validate 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
     last_exit_code=${?}
     set -e
     if [ $last_exit_code -eq 0 ]; then
         set +e
-        with_access_token $ray_build_publish 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+        ray_build_or_publish 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
         last_exit_code=${?}
         set -e
     fi
