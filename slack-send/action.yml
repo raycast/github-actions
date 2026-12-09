@@ -10,6 +10,13 @@ inputs:
   color:
     description: "The color to use: be 'good', 'warning', 'danger' or a hex code"
     required: false
+  mention-file:
+    description: >-
+      A file mapping GitHub users to Slack mentions, one `github-login=<@SLACK_ID>` per line. When set, the mention of the
+      user who triggered the run (`github.actor`, matched by the whole login) is appended to the message. A missing file
+      or an unmapped user sends the message without a mention.
+    required: false
+    default: ""
 runs:
   using: "composite"
   steps:
@@ -19,14 +26,29 @@ runs:
         SLACK_TEXT: ${{ inputs.text }}
         SLACK_WEBHOOK: ${{ inputs.webhook }}
         SLACK_COLOR: ${{ inputs.color }}
+        SLACK_MENTION_FILE: ${{ inputs.mention-file }}
       with:
         script: |
-          const text = process.env.SLACK_TEXT.replace(/\\r\\n|\\r|\\n/g, '\n');
+          const fs = require('fs');
+          let text = process.env.SLACK_TEXT.replace(/\\r\\n|\\r|\\n/g, '\n');
           const webhook = process.env.SLACK_WEBHOOK;
           const color = process.env.SLACK_COLOR;
+          const mentionFile = process.env.SLACK_MENTION_FILE;
 
           if (!webhook) throw new Error("'webhook' parameter is required");
           if (!text) throw new Error("'text' parameter is required");
+
+          if (mentionFile) {
+            let lines = [];
+            try {
+              lines = fs.readFileSync(mentionFile, 'utf8').split(/\r?\n/);
+            } catch (error) {
+              core.warning(`No Slack mention: can't read ${mentionFile} (${error.code ?? error.message})`);
+            }
+            const entry = lines.find((line) => line.split('=')[0] === context.actor);
+            const mention = entry?.slice(entry.indexOf('=') + 1).trim();
+            if (mention) text = `${text.trimEnd()} ${mention}`;
+          }
 
           const payload = color
             ? { attachments: [{ text, color }] }
