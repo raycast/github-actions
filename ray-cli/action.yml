@@ -24,6 +24,12 @@ inputs:
   raycast_api_alpha_npm_token:
     description: "NPM token for alpha version of @raycast/api"
     required: false
+  stage:
+    description: "Split a publish over two jobs (build | publish). build installs and builds the extensions into prebuilt_dir, without access_token. publish publishes what is in prebuilt_dir, without installing dependencies or building. Empty does both in one job."
+    required: false
+  prebuilt_dir:
+    description: "Directory the build stage builds the extensions into and the publish stage publishes them from"
+    required: false
 outputs:
   store_urls:
     description: "Store URLs for published extensions"
@@ -44,6 +50,8 @@ runs:
         INPUT_ALLOW_OWNERS_ONLY: ${{ inputs.allow_owners_only_for_extensions }}
         INPUT_NPMRC_PATH: ${{ inputs.npmrc_path }}
         INPUT_RAYCAST_API_ALPHA_NPM_TOKEN: ${{ inputs.raycast_api_alpha_npm_token }}
+        INPUT_STAGE: ${{ inputs.stage }}
+        INPUT_PREBUILT_DIR: ${{ inputs.prebuilt_dir }}
       run: |
         set -e -o noglob
         "$ACTION_PATH/ray_cli.sh" "$INPUT_COMMAND" "$INPUT_PATHS" "$INPUT_EXTENSION_SCHEMA" "$INPUT_ALLOW_OWNERS_ONLY" "$INPUT_NPMRC_PATH" "$INPUT_RAYCAST_API_ALPHA_NPM_TOKEN"

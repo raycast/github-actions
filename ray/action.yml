@@ -27,6 +27,9 @@ inputs:
   raycast_api_alpha_npm_token:
     description: "NPM token for alpha version of @raycast/api"
     required: false
+  stage:
+    description: "Split a publish over two jobs (build | publish). build installs and builds the extensions without access_token, and uploads the builds as an artifact. publish publishes the builds from that artifact, without installing dependencies or building. Empty does both in one job."
+    required: false
 outputs:
   command:
     description: "Ray CLI command executed"
@@ -45,25 +48,37 @@ runs:
       with:
         node-version: 22.22.2
     - name: Setup CLI
-      uses: raycast/github-actions/setup-cli@v1.18.0
+      uses: raycast/github-actions/setup-cli@v1.19.0
       with:
-        version: ${{ inputs.cli_version || '2.11.0' }}
+        version: ${{ inputs.cli_version || '2.16.0' }}
         raycast_api_alpha_npm_token: ${{ inputs.raycast_api_alpha_npm_token }}
     - name: Get command
       id: get_command
-      uses: raycast/github-actions/get-command@v1.18.0
+      uses: raycast/github-actions/get-command@v1.19.0
       with:
         custom_command: ${{ inputs.command }}
         github_event_name: ${{ github.event_name }}
     - name: Get changed extensions
       id: get_changed_extensions
-      uses: raycast/github-actions/get-changed-extensions@v1.18.0
+      uses: raycast/github-actions/get-changed-extensions@v1.19.0
       with:
         custom_paths: ${{ inputs.paths }}
         github_event_name: ${{ github.event_name }}
+    - name: Download prebuilt extensions
+      if: inputs.stage == 'publish'
+      uses: actions/download-artifact@v8
+      with:
+        name: raycast-prebuilt-extensions
+        path: ${{ runner.temp }}/raycast-prebuilt-download
+    - name: Unpack prebuilt extensions
+      if: inputs.stage == 'publish'
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/raycast-prebuilt"
+        tar -xzf "$RUNNER_TEMP/raycast-prebuilt-download/raycast-prebuilt.tgz" -C "$RUNNER_TEMP/raycast-prebuilt"
     - name: Ray CLI
       id: ray_cli
-      uses: raycast/github-actions/ray-cli@v1.18.0
+      uses: raycast/github-actions/ray-cli@v1.19.0
       with:
         paths: ${{ steps.get_changed_extensions.outputs.paths }}
         command: ${{ steps.get_command.outputs.command }}
@@ -72,3 +87,23 @@ runs:
         allow_owners_only_for_extensions: ${{ inputs.allow_owners_only_for_extensions }}
         npmrc_path: ${{ inputs.npmrc_path }}
         raycast_api_alpha_npm_token: ${{ inputs.raycast_api_alpha_npm_token }}
+        stage: ${{ inputs.stage }}
+        prebuilt_dir: ${{ inputs.stage && format('{0}/raycast-prebuilt', runner.temp) || '' }}
+    # Also uploads when some extensions failed to build, so the others still get published.
+    # A tarball keeps file modes, such as the executable bit of compiled Swift and Rust binaries,
+    # which the artifact's zip doesn't.
+    - name: Pack prebuilt extensions
+      if: ${{ !cancelled() && inputs.stage == 'build' && steps.get_command.outputs.command == 'publish' }}
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/raycast-prebuilt"
+        COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/raycast-prebuilt.tgz" -C "$RUNNER_TEMP/raycast-prebuilt" .
+    - name: Upload prebuilt extensions
+      if: ${{ !cancelled() && inputs.stage == 'build' && steps.get_command.outputs.command == 'publish' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: raycast-prebuilt-extensions
+        path: ${{ runner.temp }}/raycast-prebuilt.tgz
+        if-no-files-found: error
+        retention-days: 1
+        overwrite: true
