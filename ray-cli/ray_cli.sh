@@ -43,11 +43,48 @@ if [ ! -z "$6" ]; then
     raycast_api_alpha_npm_token=$6
 fi
 
+# A publish can be split over two jobs. The "build" stage installs, validates and builds the
+# extensions into prebuilt_dir, without the access token. The "publish" stage publishes what is in
+# prebuilt_dir, without installing dependencies or building. Without a stage, one job does both.
+stage=${INPUT_STAGE:-}
+prebuilt_dir=${INPUT_PREBUILT_DIR:-}
+case $stage in
+    "")
+    ;;
+
+    build)
+    access_token=""
+    ;;
+
+    publish)
+    if [ "$command" != "publish" ]; then
+        echo "::error::The publish stage only runs the publish command"
+        exit 1
+    fi
+    ;;
+
+    *)
+    echo "Unsupported stage. '' | 'build' | 'publish'"
+    exit 1
+    ;;
+esac
+if [ -n "$stage" ] && [ -z "$prebuilt_dir" ]; then
+    echo "::error::The $stage stage needs a prebuilt directory"
+    exit 1
+fi
+
+# Prints the Store API URL of an organization, or fails for a handle that can't be one.
+function organization_api_url() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    echo "${RAY_APIURL:-https://www.raycast.com}/api/v1/organizations/$1"
+}
+
 # Tells whether the Store returns an organization to a request without an access token.
 # Anything else (not found, a network error, an unexpected handle) counts as "no".
 function can_look_up_organization_without_token() {
-    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
-    curl --silent --fail --output /dev/null --max-time 10 "https://www.raycast.com/api/v1/organizations/$1"
+    local url
+    url=$(organization_api_url "$1") || return 1
+    curl --silent --fail --output /dev/null --max-time 10 "$url"
 }
 
 # Runs ray validate. It runs tools from the extension's own node_modules, so it gets the access
@@ -65,7 +102,9 @@ function run_ray_validate() {
 
 # Runs ray build or ray publish. Only publishing needs the access token.
 function ray_build_or_publish() {
-    if [ "$command" == "publish" ] && [ -n "$access_token" ]; then
+    if [ "$stage" == "build" ] && [ "$command" == "publish" ]; then
+        build_for_publish
+    elif [ "$command" == "publish" ] && [ -n "$access_token" ]; then
         RAY_TOKEN=$access_token $ray_build_publish
     else
         $ray_build_publish
@@ -91,6 +130,49 @@ function ray_command_from_string() {
     esac
 }
 ray_command_from_string $command
+
+# The build stage has no access token to look up the owner of an extension in a private
+# organization. The publish stage looks it up instead, see check_owner.
+if [ "$stage" == "build" ]; then
+    ray_validate_options="--skip-owner"
+fi
+
+# Builds the extension the way ray publish does, into prebuilt_dir for the publish stage. It builds
+# into ./<name> first, as ray publish does, so the source maps hold the same relative paths.
+function build_for_publish() {
+    local name
+    name=$(jq -r '.name' package.json)
+    ray build -e dist -o "./$name" --non-interactive --emoji --exit-on-error || return 1
+    mkdir -p "$prebuilt_dir"
+    rm -rf "$prebuilt_dir/$extension_folder"
+    mv "./$name" "$prebuilt_dir/$extension_folder"
+}
+
+# Checks that the owner of the extension exists, as ray validate does before a publish in one job.
+function check_owner() {
+    local owner url
+    owner=$(jq -r '.owner | values' package.json)
+    if [ -z "$owner" ]; then
+        return 0
+    fi
+    # The token goes to curl through its standard input, which, unlike arguments, isn't visible
+    # in the process list.
+    if ! url=$(organization_api_url "$owner") ||
+        ! curl --silent --fail --output /dev/null --max-time 10 --config - "$url" <<< "header = \"Authorization: Bearer $access_token\""; then
+        echo "Could not find the organization '$owner', the owner of $extension_folder"
+        return 1
+    fi
+}
+
+# Publishes what the build stage built for this extension. Nothing is installed or built here.
+function publish_prebuilt() {
+    if [ ! -f "$prebuilt_dir/$extension_folder/package.json" ]; then
+        echo "The build stage did not build $extension_folder"
+        return 1
+    fi
+    check_owner || return 1
+    RAY_TOKEN=$access_token $ray_build_publish --prebuilt "$prebuilt_dir/$extension_folder"
+}
 
 printf "🤖 %d extensions found\n" "${#paths[@]}"
 printf '%s\n' "${paths[@]}"
@@ -142,61 +224,69 @@ for dir in "${paths[@]}" ; do
         fi
     fi
 
-    ### Create .npmrc if needed
-    cleanup_npmrc=false
-    if [ ! -z "$npmrc_path" ]; then
-        echo "Using npmrc from $npmrc_path"
-        cp $npmrc_path .npmrc
-        cleanup_npmrc=true
-    else
-        api_version=$(jq '.dependencies."@raycast/api"' package.json)
-        if [[ "$api_version" == *"alpha"* ]]; then
-            if [ -z "$raycast_api_alpha_npm_token" ]; then
-                echo "::error::Alpha version of @raycast/api used without raycast_api_alpha_npm_token parameter"
-                exit_code=1
-                continue
-            else
-                echo "Generating .npmrc for alpha version of @raycast/api"
-                echo "//npm.pkg.github.com/:_authToken=$raycast_api_alpha_npm_token" > .npmrc
-                echo "@raycast:registry=https://npm.pkg.github.com" >> .npmrc
-                echo "legacy-peer-deps=true" >> .npmrc
-                cleanup_npmrc=true
-            fi
-        fi
-    fi
-
-    # npm ci doesn't allow us to silence output properly
-    # run it silently first and if it fails run it without silencing
-    # --ignore-scripts: install scripts of the extension and its dependencies must not run here
-    set +e
-    npm ci --ignore-scripts --silent
-    last_exit_code=${?}
-    set -e
-
-    if [ $last_exit_code -ne 0 ]; then
-        echo "::error::Npm ci failed for $extension_folder"
+    if [ "$stage" == "publish" ]; then
+        ### Publish what the build stage built
         set +e
-        npm ci --ignore-scripts
-        set -e
-        exit_code=1
-        continue
-    fi
-
-    ### Cleanup `.npmrc`
-    if [ "$cleanup_npmrc" = true ] ; then
-        rm .npmrc
-    fi
-
-    ### Validate
-    set +e
-    run_ray_validate 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
-    last_exit_code=${?}
-    set -e
-    if [ $last_exit_code -eq 0 ]; then
-        set +e
-        ray_build_or_publish 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+        publish_prebuilt 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
         last_exit_code=${?}
         set -e
+    else
+        ### Create .npmrc if needed
+        cleanup_npmrc=false
+        if [ ! -z "$npmrc_path" ]; then
+            echo "Using npmrc from $npmrc_path"
+            cp $npmrc_path .npmrc
+            cleanup_npmrc=true
+        else
+            api_version=$(jq '.dependencies."@raycast/api"' package.json)
+            if [[ "$api_version" == *"alpha"* ]]; then
+                if [ -z "$raycast_api_alpha_npm_token" ]; then
+                    echo "::error::Alpha version of @raycast/api used without raycast_api_alpha_npm_token parameter"
+                    exit_code=1
+                    continue
+                else
+                    echo "Generating .npmrc for alpha version of @raycast/api"
+                    echo "//npm.pkg.github.com/:_authToken=$raycast_api_alpha_npm_token" > .npmrc
+                    echo "@raycast:registry=https://npm.pkg.github.com" >> .npmrc
+                    echo "legacy-peer-deps=true" >> .npmrc
+                    cleanup_npmrc=true
+                fi
+            fi
+        fi
+
+        # npm ci doesn't allow us to silence output properly
+        # run it silently first and if it fails run it without silencing
+        # --ignore-scripts: install scripts of the extension and its dependencies must not run here
+        set +e
+        npm ci --ignore-scripts --silent
+        last_exit_code=${?}
+        set -e
+
+        if [ $last_exit_code -ne 0 ]; then
+            echo "::error::Npm ci failed for $extension_folder"
+            set +e
+            npm ci --ignore-scripts
+            set -e
+            exit_code=1
+            continue
+        fi
+
+        ### Cleanup `.npmrc`
+        if [ "$cleanup_npmrc" = true ] ; then
+            rm .npmrc
+        fi
+
+        ### Validate
+        set +e
+        run_ray_validate 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+        last_exit_code=${?}
+        set -e
+        if [ $last_exit_code -eq 0 ]; then
+            set +e
+            ray_build_or_publish 2>&1 | tee $ray_ci_log_file ; test ${PIPESTATUS[0]} -eq 0
+            last_exit_code=${?}
+            set -e
+        fi
     fi
 
     #cleanup npm
@@ -209,7 +299,8 @@ for dir in "${paths[@]}" ; do
         error_message=`cat $ray_ci_log_file | tail -1`
         echo "::error title=$command failed for $extension_folder::$error_message"
     else
-        if [ "$command" == "publish" ]; then
+        # The build stage only builds. The publish stage reports what it published.
+        if [ "$command" == "publish" ] && [ "$stage" != "build" ]; then
             author=`cat package.json | jq -r '.author | values'`
             owner=`cat package.json | jq -r '.owner | values'`
             name=`cat package.json | jq -r '.name | values'`
